@@ -1,0 +1,140 @@
+const express = require("express");
+const path = require("path");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public")));
+
+let requests = [];
+const balances = new Map();
+
+function getOrCreateBalance(email) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!balances.has(key)) {
+    balances.set(key, { lockedDeposit: 0, profitBalance: 0 });
+  }
+  return balances.get(key);
+}
+
+app.post("/api/requests", (req, res) => {
+  const {
+    userEmail,
+    title,
+    code,
+    type = "DEPOSIT",
+    asset = "USD",
+    amount = 0,
+    netAmount = 0,
+    profitBalance
+  } = req.body || {};
+
+  if (!userEmail || !title || !code) {
+    return res.status(400).json({ ok: false, error: "All fields are required" });
+  }
+
+  const normalizedEmail = String(userEmail).trim().toLowerCase();
+  const normalizedCode = String(code).trim();
+  const reqType = String(type).toUpperCase() === "WITHDRAW" ? "WITHDRAW" : "DEPOSIT";
+
+  if (reqType === "DEPOSIT") {
+    const duplicate = requests.find(
+      (r) => r.type === "DEPOSIT" && r.code.toLowerCase() === normalizedCode.toLowerCase()
+    );
+    if (duplicate) {
+      return res.status(409).json({
+        ok: false,
+        error: "This transaction hash has already been submitted."
+      });
+    }
+  }
+
+  const bal = getOrCreateBalance(normalizedEmail);
+  if (typeof profitBalance === "number" && !Number.isNaN(profitBalance) && profitBalance >= 0) {
+    bal.profitBalance = +profitBalance.toFixed(2);
+  }
+
+  const parsedAmount = Number(amount) || 0;
+  const parsedNet = Number(netAmount) || parsedAmount;
+
+  if (reqType === "WITHDRAW" && parsedAmount > bal.profitBalance) {
+    return res.status(400).json({
+      ok: false,
+      error: "Insufficient profit balance for withdrawal."
+    });
+  }
+
+  const item = {
+    id: Date.now().toString() + "_" + Math.random().toString(36).slice(2, 6),
+    userEmail: normalizedEmail,
+    title: String(title).trim(),
+    code: normalizedCode,
+    type: reqType,
+    asset: String(asset).trim(),
+    amount: +parsedAmount.toFixed(2),
+    netAmount: +parsedNet.toFixed(2),
+    status: "PENDING",
+    createdAt: new Date().toLocaleString()
+  };
+
+  requests.unshift(item);
+  res.json({ ok: true, item, balance: bal });
+});
+
+app.get("/api/my-requests", (req, res) => {
+  const email = String(req.query.email || "").trim().toLowerCase();
+  const mine = requests.filter((r) => r.userEmail === email);
+  const balance = getOrCreateBalance(email);
+  res.json({ ok: true, items: mine, balance });
+});
+
+app.get("/adminpaneloto", (req, res) => {
+  res.sendFile(path.join(__dirname, "adminpaneloto.html"));
+});
+
+function requireAdmin(req, res, next) {
+  const expected = process.env.ADMIN_PASS || "admin123";
+  const provided = req.headers["x-admin-pass"];
+  if (provided !== expected) {
+    return res.status(401).json({ ok: false, error: "Invalid password" });
+  }
+  next();
+}
+
+app.get("/api/admin/requests", requireAdmin, (req, res) => {
+  res.json({ ok: true, items: requests });
+});
+
+app.patch("/api/admin/requests/:id", requireAdmin, (req, res) => {
+  const { status } = req.body || {};
+  if (!["APPROVED", "REJECTED"].includes(status)) {
+    return res.status(400).json({ ok: false, error: "Invalid status" });
+  }
+
+  const target = requests.find((r) => r.id === req.params.id);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: "Not found" });
+  }
+
+  if (target.status !== "PENDING") {
+    return res.status(400).json({ ok: false, error: "Request already processed" });
+  }
+
+  const bal = getOrCreateBalance(target.userEmail);
+
+  if (status === "APPROVED") {
+    if (target.type === "DEPOSIT") {
+      bal.lockedDeposit = +(bal.lockedDeposit + target.netAmount).toFixed(2);
+    } else if (target.type === "WITHDRAW") {
+      bal.profitBalance = Math.max(0, +(bal.profitBalance - target.amount).toFixed(2));
+    }
+  }
+
+  target.status = status;
+  res.json({ ok: true, item: target, balance: bal });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
